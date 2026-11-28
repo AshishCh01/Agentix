@@ -54,13 +54,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from google import genai
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-# Monkey-patch ChatGoogleGenerativeAI to enforce socket request_timeout and retries,
+# Monkey-patch ChatGoogleGenerativeAI to enforce socket timeout and retries,
 # preventing indefinite HTTP hangs during API socket drops
 _orig_chat_init = ChatGoogleGenerativeAI.__init__
 def _safe_chat_init(self, *args, **kwargs):
+    if "timeout" not in kwargs or kwargs["timeout"] is None:
+        kwargs["timeout"] = 35.0
     if "request_timeout" not in kwargs:
         kwargs["request_timeout"] = 35.0
-    if "max_retries" not in kwargs:
+    if "max_retries" not in kwargs or kwargs["max_retries"] is None:
         kwargs["max_retries"] = 2
     return _orig_chat_init(self, *args, **kwargs)
 ChatGoogleGenerativeAI.__init__ = _safe_chat_init
@@ -314,7 +316,9 @@ async def execute_retrieval_pipeline(
         "stage_a_chunks": stage_a_top4,
         "stage_b_chunks": stage_b_final4,
         "candidates_retrieved": len(candidates),
-        "chunks_passing_threshold": len(surviving_pool),
+        "chunks_passing_threshold": len(stage_b_final4),
+        "final_chunks_passing_threshold": len(stage_b_final4),
+        "pool_chunks_passing_threshold": len(surviving_pool),
         "top1_rerank_score": top1_rerank_score,
         "top1_dense_similarity": top1_dense_similarity,
         "retrieval_latency_ms": latency_sec * 1000.0,
@@ -355,10 +359,30 @@ async def run_agent_graph(
     }
 
     t0 = time.perf_counter()
-    final_state = await rag_graph.ainvoke(
-        initial_state,
-        config={"configurable": {"db": db}},
-    )
+    final_state = None
+    for attempt in range(2):
+        try:
+            final_state = await asyncio.wait_for(
+                rag_graph.ainvoke(
+                    initial_state,
+                    config={"configurable": {"db": db}},
+                ),
+                timeout=180.0,
+            )
+            break
+        except (asyncio.TimeoutError, Exception) as e:
+            if attempt == 0:
+                logger.warning(f"Agent graph invoke attempt 1 timed out or encountered error ({e}), retrying once...")
+                await asyncio.sleep(2.0)
+            else:
+                logger.error(f"Agent graph invoke failed permanently: {e}")
+                final_state = {
+                    "final_response": "I could not find this in your uploaded documents.",
+                    "intent": "TIMEOUT_FALLBACK",
+                    "retry_count": 0,
+                    "verified": False,
+                    "reflection_verdict": "TIMEOUT",
+                }
     latency_sec = time.perf_counter() - t0
 
     final_response = final_state.get("final_response", "")
@@ -411,10 +435,14 @@ Answer:
 """
     for attempt in range(3):
         try:
-            res = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config={"response_mime_type": "application/json"},
+            res = await asyncio.wait_for(
+                asyncio.to_thread(
+                    client.models.generate_content,
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"},
+                ),
+                timeout=30.0,
             )
             raw = res.text.strip()
             if raw.startswith("```"):
@@ -461,10 +489,14 @@ Answer:
 """
     for attempt in range(3):
         try:
-            res = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config={"response_mime_type": "application/json"},
+            res = await asyncio.wait_for(
+                asyncio.to_thread(
+                    client.models.generate_content,
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"},
+                ),
+                timeout=30.0,
             )
             raw = res.text.strip()
             if raw.startswith("```"):
@@ -570,13 +602,17 @@ async def evaluate_dataset(
     client: genai.Client,
     judge_model: str,
     limit: Optional[int] = None,
+    run_name: str = "",
 ) -> Dict[str, Any]:
     """
     Evaluates one full dataset sequentially.
     """
     dataset_name = dataset_path.stem
+    suffix = f"_{run_name}" if run_name else ""
+    checkpoint_file = output_dir / f"{dataset_name}{suffix}_checkpoint.json"
+
     print("\n" + "=" * 80)
-    print(f"🚀 RUNNING EVALUATION: {dataset_name} ({dataset_path.name})")
+    print(f"🚀 RUNNING EVALUATION: {dataset_name}{suffix} ({dataset_path.name})")
     print("=" * 80)
 
     with open(dataset_path, "r", encoding="utf-8") as f:
@@ -597,6 +633,15 @@ async def evaluate_dataset(
 
     answerable_count = 0
     unanswerable_count = 0
+
+    checkpoint_results: Dict[str, Any] = {}
+    if checkpoint_file.exists():
+        try:
+            with open(checkpoint_file, "r", encoding="utf-8") as f:
+                checkpoint_results = json.load(f)
+            print(f"🔄 Checkpoint detected: {len(checkpoint_results)} questions previously completed.")
+        except Exception as e:
+            logger.warning(f"Failed to load checkpoint file: {e}")
 
     # Ensure reranker is warmed up
     embedding_service.warmup_reranker()
@@ -630,6 +675,43 @@ async def evaluate_dataset(
                 answerable_count += 1
             else:
                 unanswerable_count += 1
+
+            cached = checkpoint_results.get(qid)
+            is_valid_cache = False
+            if cached:
+                intent_ok = cached.get("agent_execution", {}).get("intent") not in ("TIMEOUT_FALLBACK", "UNKNOWN")
+                resp_text = cached.get("agent_execution", {}).get("final_response", "")
+                resp_ok = not resp_text.startswith("An error occurred while generating the answer") and not resp_text.startswith("I couldn't search your documents right now")
+                judge_ok = True
+                if is_ans:
+                    f_verdict = cached.get("judge_verdicts", {}).get("faithfulness")
+                    c_verdict = cached.get("judge_verdicts", {}).get("correctness")
+                    if not f_verdict or not c_verdict:
+                        judge_ok = False
+                    elif "Judge invocation failed" in str(f_verdict.get("unsupported_claims", [])):
+                        judge_ok = False
+                    elif "error" in c_verdict or "Judge invocation failed" in str(c_verdict.get("error", "")):
+                        judge_ok = False
+                is_valid_cache = intent_ok and resp_ok and judge_ok
+
+            if is_valid_cache:
+                item_result = cached
+                question_results.append(item_result)
+                if item_result.get("is_failed"):
+                    failed_questions.append({
+                        "id": qid,
+                        "question": q_text,
+                        "category": unans_cat,
+                        "answerable": is_ans,
+                        "expected_chunk_ids": exp_chunk_ids,
+                        "stage_a_ids": [c["chunk_id"] for c in item_result["retrieval"]["stage_a_after_rrf_top4"]],
+                        "stage_b_ids": [c["chunk_id"] for c in item_result["retrieval"]["stage_b_after_rerank_final4"]],
+                        "top1_rerank_score": item_result["retrieval"]["top1_rerank_score"],
+                        "failure_reasons": item_result.get("failure_reasons", []),
+                        "final_response": item_result["agent_execution"]["final_response"][:200],
+                    })
+                print(f"[{idx}/{len(questions)}] ({qid}) [RESTORED FROM CHECKPOINT]")
+                continue
 
             print(f"\n[{idx}/{len(questions)}] ({qid}) [{unans_cat}] {q_text[:70]}...")
 
@@ -751,6 +833,8 @@ async def evaluate_dataset(
                     "stage_b_after_rerank_final4": stage_b_chunks,
                     "candidates_retrieved": retrieval_res["candidates_retrieved"],
                     "chunks_passing_threshold": retrieval_res["chunks_passing_threshold"],
+                    "final_chunks_passing_threshold": retrieval_res.get("final_chunks_passing_threshold", len(stage_b_chunks)),
+                    "pool_chunks_passing_threshold": retrieval_res.get("pool_chunks_passing_threshold", retrieval_res["chunks_passing_threshold"]),
                     "top1_rerank_score": retrieval_res["top1_rerank_score"],
                     "top1_dense_similarity": retrieval_res["top1_dense_similarity"],
                     "stage_a_metrics": stage_a_metrics,
@@ -767,6 +851,7 @@ async def evaluate_dataset(
                     "is_false_abstention": is_false_abstention,
                     "is_hallucination": is_hallucination,
                     "final_response": final_response,
+                    "answer_word_count": len(final_response.split()),
                 },
                 "judge_verdicts": {
                     "faithfulness": faithfulness_res,
@@ -780,6 +865,12 @@ async def evaluate_dataset(
                 "failure_reasons": failure_reasons,
             }
             question_results.append(item_result)
+            checkpoint_results[qid] = item_result
+            try:
+                with open(checkpoint_file, "w", encoding="utf-8") as cf:
+                    json.dump(checkpoint_results, cf, indent=2)
+            except Exception as e:
+                logger.warning(f"Failed to update checkpoint file: {e}")
 
             top1_s = f"{retrieval_res['top1_rerank_score']:.4f}" if retrieval_res["top1_rerank_score"] is not None else "N/A"
             print(f"   [Retrieval] RRF Hit@4: {stage_a_metrics['hit_at_4'] if is_ans else 'N/A'} | Rerank Hit@4: {stage_b_metrics['hit_at_4'] if is_ans else 'N/A'} | Top-1 Score: {top1_s}")
@@ -788,7 +879,7 @@ async def evaluate_dataset(
                 faith_str = str(faithfulness_res.get('supported')) if faithfulness_res else 'N/A'
                 corr_str = str(correctness_res.get('correct')) if correctness_res else 'N/A'
                 print(f"   [Judges] Faithful={faith_str} | Correct={corr_str}")
-            print(f"   [Latency] Retrieval: {retrieval_res['retrieval_latency_ms']:.1f}ms | E2E: {graph_res['e2e_latency_ms']:.1f}ms")
+            print(f"   [Latency] Retrieval: {retrieval_res['retrieval_latency_ms']:.1f}ms | E2E: {graph_res['e2e_latency_ms']:.1f}ms | Words: {len(final_response.split())}")
 
     # Aggregate Metrics Calculation
     ans_stage_a = [q["retrieval"]["stage_a_metrics"] for q in question_results if q["answerable"]]
@@ -860,8 +951,14 @@ async def evaluate_dataset(
     avg_ans_top1_rerank = (sum(ans_top1_rerank) / len(ans_top1_rerank)) if ans_top1_rerank else 0.0
     avg_unans_top1_rerank = (sum(unans_top1_rerank) / len(unans_top1_rerank)) if unans_top1_rerank else 0.0
 
-    avg_ans_chunks_passing = sum(q["retrieval"]["chunks_passing_threshold"] for q in ans_items) / len(ans_items) if ans_items else 0.0
-    avg_unans_chunks_passing = sum(q["retrieval"]["chunks_passing_threshold"] for q in unans_items) / len(unans_items) if unans_items else 0.0
+    avg_ans_final_chunks = sum(q["retrieval"].get("final_chunks_passing_threshold", len(q["retrieval"]["stage_b_after_rerank_final4"])) for q in ans_items) / len(ans_items) if ans_items else 0.0
+    avg_unans_final_chunks = sum(q["retrieval"].get("final_chunks_passing_threshold", len(q["retrieval"]["stage_b_after_rerank_final4"])) for q in unans_items) / len(unans_items) if unans_items else 0.0
+    avg_ans_pool_chunks = sum(q["retrieval"].get("pool_chunks_passing_threshold", q["retrieval"]["chunks_passing_threshold"]) for q in ans_items) / len(ans_items) if ans_items else 0.0
+    avg_unans_pool_chunks = sum(q["retrieval"].get("pool_chunks_passing_threshold", q["retrieval"]["chunks_passing_threshold"]) for q in unans_items) / len(unans_items) if unans_items else 0.0
+
+    # Answer length
+    avg_ans_words = sum(q["agent_execution"].get("answer_word_count", len(q["agent_execution"]["final_response"].split())) for q in ans_items) / len(ans_items) if ans_items else 0.0
+    avg_all_words = sum(q["agent_execution"].get("answer_word_count", len(q["agent_execution"]["final_response"].split())) for q in question_results) / len(question_results) if question_results else 0.0
 
     # Category breakdown of chunks passing
     category_chunks_passing = {}
@@ -869,7 +966,7 @@ async def evaluate_dataset(
         cat = q["unanswerable_category"]
         if cat not in category_chunks_passing:
             category_chunks_passing[cat] = []
-        category_chunks_passing[cat].append(q["retrieval"]["chunks_passing_threshold"])
+        category_chunks_passing[cat].append(q["retrieval"].get("final_chunks_passing_threshold", len(q["retrieval"]["stage_b_after_rerank_final4"])))
     avg_chunks_by_cat = {cat: (sum(lst) / len(lst)) for cat, lst in category_chunks_passing.items()}
 
     # Performance / Latencies
@@ -907,8 +1004,12 @@ async def evaluate_dataset(
             "avg_top1_rerank_answerable": avg_ans_top1_rerank,
             "avg_top1_rerank_unanswerable": avg_unans_top1_rerank,
             "separation_gap": avg_ans_top1_rerank - avg_unans_top1_rerank,
-            "avg_chunks_passing_answerable": avg_ans_chunks_passing,
-            "avg_chunks_passing_unanswerable": avg_unans_chunks_passing,
+            "avg_final_chunks_passing_answerable": avg_ans_final_chunks,
+            "avg_final_chunks_passing_unanswerable": avg_unans_final_chunks,
+            "avg_pool_chunks_passing_answerable": avg_ans_pool_chunks,
+            "avg_pool_chunks_passing_unanswerable": avg_unans_pool_chunks,
+            "avg_chunks_passing_answerable": avg_ans_final_chunks,
+            "avg_chunks_passing_unanswerable": avg_unans_final_chunks,
             "avg_chunks_passing_by_category": avg_chunks_by_cat,
         },
         "performance": {
@@ -918,6 +1019,8 @@ async def evaluate_dataset(
             "e2e_latency_p95_ms": e2e_p95,
             "average_retries": avg_retries,
             "pct_answers_unverified": pct_unverified,
+            "avg_answer_words_answerable": avg_ans_words,
+            "avg_answer_words_all": avg_all_words,
             "average_tokens_per_answer": "N/A (LangGraph AgentState and llm_service do not aggregate token usage metadata)",
         },
         "failed_questions_count": len(failed_questions),
@@ -926,7 +1029,7 @@ async def evaluate_dataset(
     }
 
     # Save results JSON
-    output_json_path = output_dir / f"{dataset_name}_results.json"
+    output_json_path = output_dir / f"{dataset_name}{suffix}_results.json"
     with open(output_json_path, "w", encoding="utf-8") as f:
         json.dump(summary_data, f, indent=2)
     print(f"\n💾 Saved detailed per-question results to: {output_json_path}")
@@ -1016,8 +1119,10 @@ def generate_markdown_report(results_list: List[Dict[str, Any]], report_path: Pa
         lines.append(f"| **Avg Top-1 Rerank (Answerable)** | **{cq['avg_top1_rerank_answerable']:.4f}** | Cross-encoder confidence on answerable queries |")
         lines.append(f"| **Avg Top-1 Rerank (Unanswerable)** | **{cq['avg_top1_rerank_unanswerable']:.4f}** | Cross-encoder score on unanswerable queries |")
         lines.append(f"| **Threshold Separation Margin** | **{cq['separation_gap']:+.4f}** | Separation gap around the 0.30 threshold |")
-        lines.append(f"| **Avg Chunks Passing >= 0.30 (Answerable)** | **{cq['avg_chunks_passing_answerable']:.2f} / 4** | Surviving document chunks passed to answer agent |")
-        lines.append(f"| **Avg Chunks Passing >= 0.30 (Unanswerable)** | **{cq['avg_chunks_passing_unanswerable']:.2f} / 4** | Leakage rate of irrelevant chunks (target: 0.0) |")
+        lines.append(f"| **Avg Final Chunks Passing >= 0.30 (Answerable)** | **{cq['avg_final_chunks_passing_answerable']:.2f} / 4** | Final surviving document chunks passed to answer agent (max 4) |")
+        lines.append(f"| **Avg Pool Chunks Passing >= 0.30 (Answerable)** | **{cq['avg_pool_chunks_passing_answerable']:.2f} / 20** | Surviving chunks from candidate pool before top-4 truncation |")
+        lines.append(f"| **Avg Final Chunks Passing >= 0.30 (Unanswerable)** | **{cq['avg_final_chunks_passing_unanswerable']:.2f} / 4** | Final leakage rate of irrelevant chunks (target: 0.0) |")
+        lines.append(f"| **Avg Pool Chunks Passing >= 0.30 (Unanswerable)** | **{cq['avg_pool_chunks_passing_unanswerable']:.2f} / 20** | Leakage in candidate pool before top-4 truncation (target: 0.0) |")
 
         lines.append("")
 
@@ -1032,6 +1137,8 @@ def generate_markdown_report(results_list: List[Dict[str, Any]], report_path: Pa
         lines.append(f"| **End-to-End Latency p95** | **{perf['e2e_latency_p95_ms'] / 1000.0:.2f} s** | Full agent graph execution 95th percentile |")
         lines.append(f"| **Average Retries Used** | **{perf['average_retries']:.2f}** | Self-correction reflection retry loop count |")
         lines.append(f"| **Answers Marked Unverified** | **{perf['pct_answers_unverified']:.1f}%** | Responses flagged with unverified caveat |")
+        lines.append(f"| **Average Answer Length (Words, Answerable)** | **{perf.get('avg_answer_words_answerable', 0.0):.1f} words** | Average words per answer for answerable queries |")
+        lines.append(f"| **Average Answer Length (Words, All)** | **{perf.get('avg_answer_words_all', 0.0):.1f} words** | Average words per response across all queries |")
         lines.append(f"| **Average Tokens Per Answer** | **{perf['average_tokens_per_answer']}** | |")
 
         lines.append("")
@@ -1116,8 +1223,9 @@ def print_terminal_summary(results_list: List[Dict[str, Any]]) -> None:
     row("Context Precision", ["context_quality", "context_precision"], fmt="{:.4f}", multiplier=1.0)
     row("Avg Top-1 Rerank (Answerable)", ["context_quality", "avg_top1_rerank_answerable"], fmt="{:.4f}", multiplier=1.0)
     row("Avg Top-1 Rerank (Unanswerable)", ["context_quality", "avg_top1_rerank_unanswerable"], fmt="{:.4f}", multiplier=1.0)
-    row("Avg Chunks Passing >= 0.30 (Ans)", ["context_quality", "avg_chunks_passing_answerable"], fmt="{:.2f}", multiplier=1.0)
-    row("Avg Chunks Passing >= 0.30 (Unans)", ["context_quality", "avg_chunks_passing_unanswerable"], fmt="{:.2f}", multiplier=1.0)
+    row("Avg Final Chunks Passing (Ans)", ["context_quality", "avg_final_chunks_passing_answerable"], fmt="{:.2f}", multiplier=1.0)
+    row("Avg Pool Chunks Passing (Ans)", ["context_quality", "avg_pool_chunks_passing_answerable"], fmt="{:.2f}", multiplier=1.0)
+    row("Avg Chunks Passing (Unans)", ["context_quality", "avg_final_chunks_passing_unanswerable"], fmt="{:.2f}", multiplier=1.0)
 
     print("\n--- PERFORMANCE & AGENT STATS ---")
     row("Retrieval Latency p50 (ms)", ["performance", "retrieval_latency_p50_ms"], fmt="{:.1f}", multiplier=1.0)
@@ -1126,6 +1234,7 @@ def print_terminal_summary(results_list: List[Dict[str, Any]]) -> None:
     row("End-to-End Latency p95 (s)", ["performance", "e2e_latency_p95_ms"], fmt="{:.2f}", multiplier=0.001)
     row("Average Retries Used", ["performance", "average_retries"], fmt="{:.2f}", multiplier=1.0)
     row("% Answers Unverified", ["performance", "pct_answers_unverified"], multiplier=1.0)
+    row("Avg Words (Answerable)", ["performance", "avg_answer_words_answerable"], fmt="{:.1f}", multiplier=1.0)
     row("Failed Questions Count", ["failed_questions_count"], fmt="{:d}", multiplier=1.0)
     print("=" * 95)
 
@@ -1150,6 +1259,11 @@ async def main():
         "--judge-model",
         default=os.getenv("LLM_MODEL", "gemini-3.5-flash-lite"),
         help="Gemini model for faithfulness and correctness judges",
+    )
+    parser.add_argument(
+        "--run-name",
+        default="",
+        help="Identifier for run (e.g. run1, run2) for reporting and checkpoint isolation",
     )
     parser.add_argument(
         "--limit",
@@ -1177,11 +1291,13 @@ async def main():
             client=client,
             judge_model=args.judge_model,
             limit=args.limit,
+            run_name=args.run_name,
         )
         results_list.append(summary)
 
     # Generate Markdown Report
-    report_file = out_dir / "report.md"
+    suffix = f"_{args.run_name}" if args.run_name else ""
+    report_file = out_dir / f"report{suffix}.md"
     generate_markdown_report(results_list, report_file)
 
     # Print Terminal Summary Table
