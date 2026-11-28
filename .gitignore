@@ -95,3 +95,14 @@ __pycache__/
 .dev_session_id
 
 docs/
+
+Agentix_Evaluation_Metrics.docx
+
+
+scripts/
+Agentix_Evaluation_Metrics_Reference.docx
+
+eval/results/report.md
+eval/results/report_after_fix.md
+eval/results/report_run1.md
+eval/results/report_run2.md
